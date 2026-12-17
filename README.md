@@ -7,8 +7,8 @@ application repositories:
 - [HireMe-Frontend](https://github.com/HireMeOrganisation/HireMe-Frontend) — React + Vite web app
 
 It contains no application source. The release workflow checks out both
-repositories, builds them, packages the outputs together, and publishes a
-GitHub Release.
+repositories, builds them, publishes a multi-arch Docker image, packages the
+outputs together, and publishes one GitHub Release.
 
 ## Versioning
 
@@ -24,9 +24,168 @@ The combined package version is:
 | Frontend | `version` in `HireMe-Frontend/package.json`           | `A.B.C`         |
 | Combined | derived by this repository                            | `W.X.Y.Z-A.B.C` |
 
-For example, backend `1.0.0.0` and frontend `1.0.0` produce package version
-`1.0.0.0-1.0.0`. That exact version is used for the release tag, release title
-(`HireMe 1.0.0.0-1.0.0`), package directory and archive names.
+For example, backend `1.0.0.0` and frontend `1.0.0` produce version
+`1.0.0.0-1.0.0`. That exact version is used for the release tag, release title,
+Docker image tag, package directory and archive names.
+
+## Docker image
+
+Each release publishes a single combined image:
+
+```text
+ghcr.io/hiremeorganisation/hireme:<version>
+```
+
+The image is built for `linux/amd64` and `linux/arm64` and contains:
+
+- the .NET 10 backend,
+- the built SPA in `/app/wwwroot`,
+- Chromium and its dependencies, from `mcr.microsoft.com/playwright/dotnet:v1.66.0-noble`.
+
+Kestrel serves the SPA, API, `/config.js` and `/healthz` on the same origin on
+port `8080`; no separate nginx container is needed. The container runs as UID
+`1654` and stores its RSA keypair in `/data/keys`.
+
+### Quick start — bundled PostgreSQL
+
+Download these release assets into an empty directory:
+
+- `compose.yaml` (image tag pinned to the release)
+- `appsettings.Production.example.json`
+- `env.example`
+- `Caddyfile` (only needed for the optional `tls` profile)
+
+```bash
+cp env.example .env
+cp appsettings.Production.example.json appsettings.Production.json
+
+# Edit .env: at minimum set a strong POSTGRES_PASSWORD.
+# Edit appsettings.Production.json: set PasswordSalt and
+# DefaultAdminUserPassword; add Email/AI/Turnstile settings as needed.
+
+docker compose up -d
+```
+
+Open `http://localhost:8080`. The first start creates the schema (EF Core
+migrations run automatically), runs Hangfire tables and seeds the admin account:
+
+- username: `admin`
+- email: `admin@localhost`
+- password: `DefaultAdminUserPassword` from your config file
+
+The seeded password is only applied when the admin user is first created.
+
+`compose.yaml` starts the app and a `postgres:17-alpine` service on an internal
+Compose network. Postgres has no host port. Its credentials come from `.env`
+and are passed to the app as `ConnectionStrings__DefaultConnection` and
+`ConnectionStrings__HangfireConnection` environment overrides. Persisted state
+is limited to the `pgdata` and `hireme_keys` volumes (plus Caddy's own volumes
+if the optional TLS profile is enabled). The app uses `shm_size: 1gb` for
+Chromium.
+
+### HTTPS with the optional Caddy profile
+
+```bash
+HIREME_DOMAIN=hireme.example.com docker compose --profile tls up -d
+```
+
+Caddy listens on ports 80/443, obtains/renews certificates automatically and
+proxies to the app on the internal network. `HIREME_DOMAIN` may be a hostname
+or a full URL. The default (without the profile) exposes only HTTP on port
+`8080` (`HIREME_HTTP_PORT`), so it does not conflict with an existing
+Traefik/Caddy/nginx-proxy-manager/Cloudflare Tunnel setup. `EnableHttpsRedirection`
+is `false` in the example config because TLS is expected to terminate at Caddy
+or your own reverse proxy.
+
+### External PostgreSQL
+
+Use `compose.external-db.yaml` instead of `compose.yaml`:
+
+```bash
+docker compose -f compose.external-db.yaml up -d
+```
+
+That file omits the `db` service and all `ConnectionStrings__*` environment
+overrides, so set `ConnectionStrings:DefaultConnection` and
+`ConnectionStrings:HangfireConnection` in `appsettings.Production.json`.
+
+### Using `docker run` without Compose
+
+With an external database:
+
+```bash
+docker run -d --name hireme \
+  -p 8080:8080 --shm-size=1g \
+  -v "$PWD/appsettings.Production.json:/app/appsettings.Production.json:ro" \
+  -v hireme_keys:/data/keys \
+  ghcr.io/hiremeorganisation/hireme:<version>
+```
+
+The image is configured for non-root UID `1654`; if you bind-mount the keys
+directory instead of using a named volume, make it writable by that UID.
+
+## Configuration
+
+The app reads `/app/appsettings.Production.json`, mounted read-only from
+`./appsettings.Production.json`. Standard .NET environment variables override
+the file (`ConnectionStrings__DefaultConnection`, `Frontend__ApiUrl`,
+`Bootstrap__EnableTurnstile`, etc.).
+
+### Runtime frontend config
+
+No deployment-specific frontend values are baked into the Docker build:
+
+- `GET /config.js` (anonymous, `Cache-Control: no-store`) is generated from
+  `Frontend:ApiUrl` and `Frontend:DefaultLanguage` in the backend config and
+  emits `window.__HIREME_CONFIG__`.
+- `GET /Auth/GetPublicSettings` (anonymous) exposes `turnstileSiteKey` from
+  `Turnstile:SiteKey`; the login page reads it from there.
+
+For the combined image, leave `Frontend:ApiUrl` empty so the app calls the API
+on its own origin. If you point it at a different origin, also configure
+`AllowedOrigins` on the backend. `Frontend:DefaultLanguage` accepts `en`, `de`
+or `pl`; leave it empty to use the browser language. `VITE_API_URL`,
+`VITE_DEFAULT_LANGUAGE` and `VITE_TURNSTILE_SITE_KEY` remain only as local-dev
+fallbacks in the frontend repository.
+
+### Config reference
+
+| Key                                                                           | Notes                                                                                     |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `ConnectionStrings:DefaultConnection`, `ConnectionStrings:HangfireConnection` | External DBs; overridden by Compose env in the bundled stack.                             |
+| `PasswordSalt`                                                                | Set a long random value.                                                                  |
+| `DefaultAdminUserPassword`                                                    | Password for the first-run `admin` account.                                               |
+| `Frontend:ApiUrl`                                                             | Empty = same origin.                                                                      |
+| `Frontend:DefaultLanguage`                                                    | `en`, `de`, `pl` or empty for browser detection.                                          |
+| `Turnstile:SiteKey`, `Turnstile:SecretKey`                                    | Needed only when Turnstile is enabled. The site key is public and served to the frontend. |
+| `Bootstrap:EnableTurnstile`                                                   | Default for a fresh DB only. Example sets `false`.                                        |
+| `Bootstrap:EnableInviteOnly`                                                  | Default for a fresh DB only. Example sets `true`.                                         |
+| `Bootstrap:InviteOnlyCode`                                                    | Default for a fresh DB only; empty generates a random code.                               |
+| `EnableHttpsRedirection`                                                      | `false` by default; enable only when Kestrel itself terminates HTTPS.                     |
+| `EnableSwagger`                                                               | Example sets `false`. Swagger is public when enabled.                                     |
+| `Email:*`, `Ai:*`                                                             | SMTP/IMAP and AI provider keys; external services.                                        |
+
+### Bootstrap and Turnstile defaults
+
+`Bootstrap:EnableTurnstile`, `Bootstrap:EnableInviteOnly` and
+`Bootstrap:InviteOnlyCode` are used only when the corresponding rows do not
+exist in the database. After first start the database is the source of truth,
+and runtime flags are managed from the **App Configuration** UI; changing the
+config file later does not overwrite existing rows.
+
+The example config sets `Bootstrap:EnableTurnstile` to `false`, so a fresh
+self-hosted instance can log in and be configured without Cloudflare. With
+Turnstile enabled, supply both keys and register the deployment hostname with
+Cloudflare. Invite-only registration is kept on by default in the example; set
+`Bootstrap:EnableInviteOnly` to `false` for open registration, or read the
+generated invite code from **App Configuration** after logging in as Op.
+
+`/healthz` is anonymous and reports `200` when PostgreSQL is reachable and
+`503` otherwise. It is also used by the image's `HEALTHCHECK`.
+
+The image includes Chromium and the Playwright node runtime. Antigravity's
+local `agy` CLI is not included; HTTP OpenAI-compatible providers and OpenCode
+Go work without extra setup.
 
 ## Triggering a release
 
@@ -40,66 +199,95 @@ Manual runs accept:
 
 - `backend_ref` — HireMe-Backend branch, tag or commit (default `master`)
 - `frontend_ref` — HireMe-Frontend branch, tag or commit (default `master`)
-- `overwrite_existing` — rebuild and replace the assets if a release with the
-  same version already exists (default off)
+- `overwrite_existing` — rebuild and replace the image and assets if a release
+  with the same version already exists (default off)
 
-If a release with the derived version already exists, the workflow exits
-successfully without building, unless `overwrite_existing` is enabled.
+The workflow resolves the version in a `prepare` job. If a release with that
+version already exists, it exits successfully without building unless
+`overwrite_existing` is enabled. Otherwise:
+
+1. `docker` builds and pushes the multi-arch image to GHCR, tagged with the
+   combined version and `latest`.
+2. `smoke` pulls that image, starts the bundled-Postgres Compose stack and runs
+   [`scripts/smoke-image.sh`](scripts/smoke-image.sh) against it: health, runtime
+   config, Turnstile site key, SPA fallback, 404s, auth gates, admin login,
+   bootstrap DB defaults and Op endpoints.
+3. `release` builds the combined archive and publishes/updates the GitHub
+   Release with the archives, checksums and version-pinned deployment assets.
 
 Version bumps happen in the component repositories, so after changing the
 backend `AssemblyVersion` or frontend `package.json` version, run the workflow
 manually (or push a commit to this repository's `master` branch).
 
-The workflow requests `contents: write` for `GITHUB_TOKEN` so it can create the
-tag and release. If the repository or organization restricts workflow token
-permissions, set **Settings → Actions → General → Workflow permissions** to
-allow read and write permissions.
+The workflow requests `contents: write` for `GITHUB_TOKEN` (release/tag
+creation) and `packages: write` in the Docker job (GHCR push). If the repository
+or organization restricts workflow token permissions, adjust **Settings →
+Actions → General → Workflow permissions**. The GHCR package must be public for
+unauthenticated `docker compose pull`.
 
-## Release package
+## Release assets
 
 Each release is tagged with the combined version and has these assets:
 
-- `HireMe-<version>.tar.gz`
-- `HireMe-<version>.zip`
-- `SHA256SUMS`
+- `HireMe-<version>.tar.gz` — combined archive
+- `HireMe-<version>.zip` — combined archive
+- `SHA256SUMS` — checksums of the two archives
+- `compose.yaml` — bundled-Postgres stack, image pinned to `<version>`
+- `compose.external-db.yaml` — external-Postgres stack, image pinned to `<version>`
+- `Caddyfile` — config for the optional `tls` profile
+- `appsettings.Production.example.json` — example config
+- `env.example` — example `.env` for Compose
 
-Both archives contain the same directory:
+Both archives contain:
 
 ```text
 HireMe-<version>/
-├── README.md          # package overview and runtime requirements
-├── VERSION            # combined version
-├── manifest.json      # component versions, refs and commit SHAs
-├── LICENSE            # AGPL-3.0-only
+├── README.md
+├── VERSION
+├── manifest.json
+├── LICENSE
 ├── backend/           # `dotnet publish -c Release` output
 ├── frontend/          # Vite production build (`dist/`)
 └── licenses/          # component licensing policies and third-party notices
 ```
 
-Deployment prerequisites (such as the .NET 10 runtime, PostgreSQL, production
-settings and Playwright Chromium) are described in the backend README and in
-the package's `README.md`.
+The source templates for the deployment assets live in
+[`deploy/`](deploy/). `compose.yaml` in the repository uses
+`${HIREME_VERSION:-latest}`; the copies attached to releases have the release
+version substituted in place.
 
 ## Building locally
 
 Requirements: .NET 10 SDK, Node.js 22+, npm, `zip`, `tar` and a SHA-256 utility
-(`sha256sum` or `shasum`).
+(`sha256sum` or `shasum`). Building the Docker image also needs Docker with
+Buildx.
 
 ```bash
 git clone https://github.com/HireMeOrganisation/HireMe-Backend .build/backend
 git clone https://github.com/HireMeOrganisation/HireMe-Frontend .build/frontend
+
+# Release archives + rendered deploy assets in dist/ (no GitHub publishing):
 PUBLISH=0 ./scripts/release.sh
+
+# Combined Docker image:
+docker build -f docker/Dockerfile -t hireme:dev .
 ```
 
-This writes `dist/HireMe-<version>.tar.gz`, `dist/HireMe-<version>.zip` and
-`dist/SHA256SUMS` without touching GitHub. To publish locally instead, set
-`PUBLISH=1` and provide `GH_TOKEN` (or `GITHUB_TOKEN`); GitHub Actions does
-this automatically.
+To publish a release locally, set `PUBLISH=1` and provide `GH_TOKEN` (or
+`GITHUB_TOKEN`); GitHub Actions does this automatically. The Docker push is a
+separate workflow job using `docker/build-push-action`; local builds do not
+push.
 
 [`scripts/release.sh`](scripts/release.sh) accepts these optional environment
 variables: `BACKEND_SRC`, `FRONTEND_SRC`, `BACKEND_REF`, `FRONTEND_REF`,
-`BACKEND_COMMIT`, `FRONTEND_COMMIT`, `DIST_DIR`, `PUBLISH`, `OVERWRITE`, `REPO`
-and `TARGET`.
+`BACKEND_COMMIT`, `FRONTEND_COMMIT`, `DEPLOY_SRC`, `DIST_DIR`, `PUBLISH`,
+`OVERWRITE`, `REPO`, `TARGET` and `VERSION_ONLY`.
+
+The container smoke test can also be run locally against an existing server:
+
+```bash
+SMOKE_BASE_URL=http://127.0.0.1:8080 ./scripts/smoke-image.sh
+```
 
 ## License
 

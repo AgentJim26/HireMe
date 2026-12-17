@@ -10,11 +10,13 @@
 #   BACKEND_SRC, FRONTEND_SRC   source checkouts (default: .build/backend, .build/frontend)
 #   BACKEND_REF, FRONTEND_REF   ref labels recorded in the manifest (default: master)
 #   BACKEND_COMMIT, FRONTEND_COMMIT  commit overrides (default: HEAD of the checkout)
+#   DEPLOY_SRC                  deployment template directory (default: deploy)
 #   DIST_DIR                    output directory (default: dist)
 #   PUBLISH                     1 to create/update the GitHub Release, 0 to only build (default: 1)
 #   OVERWRITE                   "true" to replace assets of an existing release (default: false)
 #   REPO                        release repository (default: $GITHUB_REPOSITORY or HireMeOrganisation/HireMe)
 #   TARGET                      commit-ish for a new release tag (default: $GITHUB_SHA)
+#   VERSION_ONLY                1 to print version fields and exit without building/publishing
 #   GH_TOKEN or GITHUB_TOKEN    required when PUBLISH=1
 
 set -euo pipefail
@@ -46,8 +48,10 @@ BACKEND_REF="${BACKEND_REF:-master}"
 FRONTEND_REF="${FRONTEND_REF:-master}"
 PUBLISH="${PUBLISH:-1}"
 OVERWRITE="${OVERWRITE:-false}"
+VERSION_ONLY="${VERSION_ONLY:-0}"
 REPO="${REPO:-${GITHUB_REPOSITORY:-HireMeOrganisation/HireMe}}"
 TARGET="${TARGET:-${GITHUB_SHA:-}}"
+DEPLOY_SRC="$(abspath "${DEPLOY_SRC:-deploy}")"
 
 [ -f "$BACKEND_SRC/HireMe.csproj" ] || die "backend checkout not found at $BACKEND_SRC"
 [ -f "$FRONTEND_SRC/package.json" ] || die "frontend checkout not found at $FRONTEND_SRC"
@@ -80,6 +84,14 @@ frontend_version="$(
   die "frontend package.json version must be A.B.C, got: '${frontend_version}'"
 
 version="${backend_version}-${frontend_version}"
+
+if [ "$VERSION_ONLY" = "1" ]; then
+  printf 'version=%s\nbackend_version=%s\nfrontend_version=%s\n' \
+    "$version" "$backend_version" "$frontend_version"
+  exit 0
+fi
+
+[ -d "$DEPLOY_SRC" ] || die "deployment templates not found at $DEPLOY_SRC"
 note "Package version: $version (backend $backend_version, frontend $frontend_version)"
 
 existing_release=false
@@ -217,7 +229,7 @@ const lines = [
   "## Contents",
   "",
   "- `backend/` — published .NET 10 web API. Run it from that directory with `./HireMe` (Linux) or `dotnet HireMe.dll`.",
-  "- `frontend/` — static production build; serve these files from any web server.",
+  "- `frontend/` — static production build; runtime frontend configuration comes from the backend's `/config.js` (`apiUrl`, `defaultLanguage`) and `/Auth/GetPublicSettings` (`turnstileSiteKey`), not build-time env values.",
   "- `manifest.json` — machine-readable versions and source commits.",
   "- `VERSION` — combined package version.",
   "- `LICENSE` and `licenses/` — AGPL-3.0-only license, licensing policies and third-party notices.",
@@ -225,8 +237,10 @@ const lines = [
   "## Requirements",
   "",
   "- .NET 10 runtime, PostgreSQL and production settings/environment variables for the backend; see the backend README.",
-  "- Playwright Chromium for PDF rendering and JavaScript-rendered job pages; install it after extracting, as described in the backend README.",
-  "- A static web server for the frontend. The API URL is baked into the build from the frontend's `.env.production`.",
+  "- Playwright Chromium for PDF rendering and JavaScript-rendered job pages when running the raw package; the published Docker image already includes Chromium.",
+  "- A static web server for `frontend/`. For Docker deployments, `backend/` serves the SPA same-origin; use the published image and compose files instead.",
+  "",
+  "Docker image: `ghcr.io/hiremeorganisation/hireme:<version>` — see the release assets `compose.yaml`, `compose.external-db.yaml`, `appsettings.Production.example.json` and `env.example`.",
   "",
   "Setup guides:",
   "- https://github.com/HireMeOrganisation/HireMe-Backend#getting-started",
@@ -264,17 +278,47 @@ const lines = [
   `- **Backend:** ${env.BACKEND_VERSION} — ${env.BACKEND_SOURCE}`,
   `- **Frontend:** ${env.FRONTEND_VERSION} — ${env.FRONTEND_SOURCE}`,
   "",
+  "## Docker image",
+  "",
+  `- \`ghcr.io/hiremeorganisation/hireme:${env.VERSION}\` — \`linux/amd64\`, \`linux/arm64\``,
+  "",
   "## Assets",
   "",
   `- \`HireMe-${env.VERSION}.tar.gz\``,
   `- \`HireMe-${env.VERSION}.zip\``,
   "- `SHA256SUMS`",
+  "- `compose.yaml` — bundled-Postgres Compose stack, image tag pinned to this release",
+  "- `compose.external-db.yaml` — external-Postgres Compose stack, image tag pinned to this release",
+  "- `Caddyfile` — optional `tls` profile reverse proxy",
+  "- `appsettings.Production.example.json` — example config file",
+  "- `env.example` — example `.env` for Compose",
   "",
   "The package contains `backend/` (.NET 10 publish output), `frontend/` (static Vite build), `manifest.json`, `VERSION`, `README.md`, `LICENSE` and `licenses/` (licensing policies and third-party notices).",
+  "",
+  "Quick start: place the attached files in one directory, copy `env.example` to `.env` and set the database password, copy `appsettings.Production.example.json` to `appsettings.Production.json` and fill in secrets, then run `docker compose up -d`. For built-in HTTPS set `HIREME_DOMAIN` and run `docker compose --profile tls up -d`.",
   "",
 ];
 fs.writeFileSync(env.RELEASE_NOTES, lines.join("\n"));
 NODE
+
+# Render version-pinned deployment assets for the GitHub Release.
+note "Rendering deployment assets"
+deploy_out="$DIST_DIR/deploy"
+mkdir -p "$deploy_out"
+for deploy_file in Caddyfile appsettings.Production.example.json env.example; do
+  cp "$DEPLOY_SRC/$deploy_file" "$deploy_out/$deploy_file"
+done
+for deploy_file in compose.yaml compose.external-db.yaml; do
+  HIREME_VERSION="$version" node -e '
+    const fs = require("node:fs");
+    const input = fs.readFileSync(process.argv[1], "utf8");
+    const output = input.replaceAll("${HIREME_VERSION:-latest}", process.env.HIREME_VERSION);
+    fs.writeFileSync(process.argv[2], output);
+  ' "$DEPLOY_SRC/$deploy_file" "$deploy_out/$deploy_file"
+  if grep -q "HIREME_VERSION" "$deploy_out/$deploy_file"; then
+    die "deploy template rendering failed for $deploy_file"
+  fi
+done
 
 note "Creating archives"
 (
@@ -294,6 +338,11 @@ if [ "$PUBLISH" = "1" ]; then
     "$DIST_DIR/HireMe-${version}.tar.gz"
     "$DIST_DIR/HireMe-${version}.zip"
     "$DIST_DIR/SHA256SUMS"
+    "$deploy_out/compose.yaml"
+    "$deploy_out/compose.external-db.yaml"
+    "$deploy_out/Caddyfile"
+    "$deploy_out/appsettings.Production.example.json"
+    "$deploy_out/env.example"
   )
 
   if [ "$existing_release" = "true" ]; then
@@ -320,10 +369,12 @@ if [ "$PUBLISH" = "1" ]; then
       printf -- '- Release: %s\n' "$release_url"
       printf -- '- Backend: `%s` (`%s`)\n' "$backend_version" "${backend_commit:0:7}"
       printf -- '- Frontend: `%s` (`%s`)\n' "$frontend_version" "${frontend_commit:0:7}"
+      printf -- '- Docker image: `ghcr.io/hiremeorganisation/hireme:%s`\n' "$version"
     } >>"$GITHUB_STEP_SUMMARY"
   fi
 else
   note "PUBLISH=0: skipped GitHub Release publishing."
   note "Package ready: $DIST_DIR/HireMe-${version}.tar.gz"
   note "Package ready: $DIST_DIR/HireMe-${version}.zip"
+  note "Deploy assets ready: $deploy_out/"
 fi

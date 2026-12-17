@@ -1,0 +1,22 @@
+.git
+.github
+.gitignore
+.DS_Store
+dist
+deploy
+scripts
+README.md
+LICENSE
+
+# Docker build context only needs the source checkouts.
+.build/**/.git
+.build/**/.idea
+.build/**/node_modules
+.build/**/dist
+.build/**/bin
+.build/**/obj
+.build/**/skills
+.build/backend/private_key.pem
+.build/backend/public_key.pem
+.build/backend/appsettings.Development.json
+.build/backend/*.sln.DotSettings.user

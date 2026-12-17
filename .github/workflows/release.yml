@@ -16,7 +16,7 @@ on:
         default: master
         type: string
       overwrite_existing:
-        description: Rebuild and replace the assets of an existing release with the same version
+        description: Rebuild and replace the image and assets of an existing release with the same version
         required: false
         default: false
         type: boolean
@@ -28,14 +28,21 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  IMAGE_NAME: ghcr.io/hiremeorganisation/hireme
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_NOLOGO: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+
 jobs:
-  release:
-    name: Build and publish combined release
+  prepare:
+    name: Resolve version and release state
     runs-on: ubuntu-latest
-    env:
-      DOTNET_CLI_TELEMETRY_OPTOUT: "true"
-      DOTNET_NOLOGO: "true"
-      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      backend_version: ${{ steps.version.outputs.backend_version }}
+      frontend_version: ${{ steps.version.outputs.frontend_version }}
+      skip: ${{ steps.check_release.outputs.skip }}
     steps:
       - name: Check out release tooling
         uses: actions/checkout@v7
@@ -70,7 +77,167 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build and publish release
+      - name: Resolve package version
+        id: version
+        run: VERSION_ONLY=1 ./scripts/release.sh | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check whether the release already exists
+        id: check_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OVERWRITE: ${{ inputs.overwrite_existing == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          if gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$OVERWRITE" = "true" ]; then
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              {
+                printf '### Release `%s` already exists\n\n' "$version"
+                printf 'Overwrite requested; rebuilding the package, Docker image and release assets.\n'
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              {
+                printf '### Release `%s` already exists\n\n' "$version"
+                printf 'Skipped build and publish. Run the workflow manually with `overwrite_existing` enabled to rebuild and replace the assets.\n'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  docker:
+    name: Build and push multi-arch image
+    needs: prepare
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check out backend
+        uses: actions/checkout@v7
+        with:
+          repository: HireMeOrganisation/HireMe-Backend
+          ref: ${{ inputs.backend_ref || 'master' }}
+          path: .build/backend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out frontend
+        uses: actions/checkout@v7
+        with:
+          repository: HireMeOrganisation/HireMe-Frontend
+          ref: ${{ inputs.frontend_ref || 'master' }}
+          path: .build/frontend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.version }}
+            ${{ env.IMAGE_NAME }}:latest
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            BACKEND_VERSION=${{ needs.prepare.outputs.backend_version }}
+            FRONTEND_VERSION=${{ needs.prepare.outputs.frontend_version }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  smoke:
+    name: Smoke-test image with bundled Postgres
+    needs: [prepare, docker]
+    if: ${{ needs.prepare.result == 'success' && needs.docker.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Run bundled-Postgres Compose smoke test
+        env:
+          HIREME_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/smoke-image.sh
+
+  release:
+    name: Build package and publish release
+    needs: [prepare, docker, smoke]
+    if: ${{ needs.prepare.result == 'success' && needs.docker.result == 'success' && needs.smoke.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check out backend
+        uses: actions/checkout@v7
+        with:
+          repository: HireMeOrganisation/HireMe-Backend
+          ref: ${{ inputs.backend_ref || 'master' }}
+          path: .build/backend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out frontend
+        uses: actions/checkout@v7
+        with:
+          repository: HireMeOrganisation/HireMe-Frontend
+          ref: ${{ inputs.frontend_ref || 'master' }}
+          path: .build/frontend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Build package and publish release
         env:
           GH_TOKEN: ${{ github.token }}
           BACKEND_REF: ${{ inputs.backend_ref || 'master' }}

@@ -1,0 +1,66 @@
+name: hireme
+
+services:
+  app:
+    image: ghcr.io/hiremeorganisation/hireme:${HIREME_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      # The bundled Postgres service gets its credentials from .env. These
+      # overrides take precedence over ConnectionStrings in
+      # appsettings.Production.json; ASP.NET Core maps __ to : in config keys.
+      ConnectionStrings__DefaultConnection: "Host=db;Port=5432;Database=${POSTGRES_DB:-hireme};Username=${POSTGRES_USER:-hireme};Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env};"
+      ConnectionStrings__HangfireConnection: "Host=db;Port=5432;Database=${POSTGRES_DB:-hireme};Username=${POSTGRES_USER:-hireme};Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env};"
+    ports:
+      - "${HIREME_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./appsettings.Production.json:/app/appsettings.Production.json:ro
+      - hireme_keys:/data/keys
+    shm_size: "1gb"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-hireme}
+      POSTGRES_USER: ${POSTGRES_USER:-hireme}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    # Intentionally no ports: Postgres is reachable only on the internal
+    # Compose network.
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Optional HTTPS reverse proxy:
+  #   HIREME_DOMAIN=hireme.example.com docker compose --profile tls up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    environment:
+      HIREME_DOMAIN: ${HIREME_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  hireme_keys:
+  # Only used by the optional tls profile (Caddy's certificates/state).
+  caddy_data:
+  caddy_config:

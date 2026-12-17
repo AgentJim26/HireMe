@@ -1,0 +1,42 @@
+name: hireme
+
+# External-Postgres variant: no db service and no ConnectionStrings env
+# overrides. Set ConnectionStrings:DefaultConnection and
+# ConnectionStrings:HangfireConnection in appsettings.Production.json.
+services:
+  app:
+    image: ghcr.io/hiremeorganisation/hireme:${HIREME_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+    ports:
+      - "${HIREME_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./appsettings.Production.json:/app/appsettings.Production.json:ro
+      - hireme_keys:/data/keys
+    shm_size: "1gb"
+
+  # Optional HTTPS reverse proxy:
+  #   HIREME_DOMAIN=hireme.example.com docker compose -f compose.external-db.yaml --profile tls up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    environment:
+      HIREME_DOMAIN: ${HIREME_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  hireme_keys:
+  # Only used by the optional tls profile (Caddy's certificates/state).
+  caddy_data:
+  caddy_config:
