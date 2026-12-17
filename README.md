@@ -222,8 +222,16 @@ manually (or push a commit to this repository's `master` branch).
 The workflow requests `contents: write` for `GITHUB_TOKEN` (release/tag
 creation) and `packages: write` in the Docker job (GHCR push). If the repository
 or organization restricts workflow token permissions, adjust **Settings →
-Actions → General → Workflow permissions**. The GHCR package must be public for
-unauthenticated `docker compose pull`.
+Actions → General → Workflow permissions**.
+
+The GHCR package must be public for unauthenticated `docker compose pull`.
+GHCR packages are private when first published, and package visibility can only
+be changed in the GitHub UI: open the
+[package settings](https://github.com/orgs/HireMeOrganisation/packages/container/hireme/settings),
+click **Change visibility** under **Danger Zone** and choose **Public**. This is
+a one-time step per package, not per release. Until it is done (or for a
+private package), authenticate with a token that has `read:packages` using
+`docker login ghcr.io` before pulling.
 
 ## Release assets
 
