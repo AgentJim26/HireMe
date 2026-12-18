@@ -1,0 +1,33 @@
+# Account-login overlay for the HireMe image.
+#
+# Release copies of this file have the FROM tag pinned to the release version;
+# in this repository it tracks :latest.
+#
+# In your deployment directory (next to compose.yaml / appsettings.Production.json):
+#   docker build -f Dockerfile.antigravity -t hireme:antigravity .
+#   docker compose -f compose.yaml -f compose.antigravity.yaml up -d
+#   docker compose -f compose.yaml -f compose.antigravity.yaml exec app agy login --no-browser
+#
+# The compose override mounts /home/app as a named volume so the file-based OAuth
+# token persists across container recreations. See README.md.
+FROM ghcr.io/hiremeorganisation/hireme:latest
+
+USER root
+
+# Install the CLI as root. Do not set HOME yet: the installer writes its cache
+# under the caller's $HOME, and we want /home/app clean for the app user.
+# The app image already provides curl/tar/sha512sum and Ubuntu 24.04 glibc.
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
+    && /usr/local/bin/agy --version \
+    && install -d -o 1654 -g 1654 /home/app
+
+# Account auth in a headless container:
+# - AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 bypasses the OS keyring (there is none in
+#   this image) and keeps the OAuth token in a file under $HOME.
+# - AGY_CLI_DISABLE_AUTO_UPDATE=1 keeps the image-managed binary immutable;
+#   upgrade by rebuilding the overlay with a newer base image.
+ENV HOME=/home/app
+ENV AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=1
+
+USER 1654:1654

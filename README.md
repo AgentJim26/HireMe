@@ -54,6 +54,8 @@ Download these release assets into an empty directory:
 - `appsettings.Production.example.json`
 - `env.example`
 - `Caddyfile` (only needed for the optional `tls` profile)
+- `compose.antigravity.yaml` and `Dockerfile.antigravity` (only for the optional
+  [Antigravity account-login overlay](#antigravity-account-login-agy-cli))
 
 ```bash
 cp env.example .env
@@ -124,6 +126,97 @@ docker run -d --name hireme \
 The image is configured for non-root UID `1654`; if you bind-mount the keys
 directory instead of using a named volume, make it writable by that UID.
 
+### Antigravity account login (`agy` CLI)
+
+The default image does not include Antigravity's local `agy` CLI. Two additional
+release assets provide an opt-in overlay that installs `agy` and signs it in with
+a Google account (Antigravity/Gemini plan session, not a Gemini API key):
+
+- `Dockerfile.antigravity` — derived image based on the pinned HireMe image. It
+  installs `agy`, runs as UID `1654`, sets `HOME=/home/app`, disables the CLI's
+  self-update, and forces file-based token storage
+  (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`) because the container has no OS keyring.
+- `compose.antigravity.yaml` — Compose override that adds those environment
+  variables and a persistent `antigravity_home` named volume at `/home/app`, so
+  the OAuth token and `agy` config survive container recreations and upgrades.
+
+The source copies are [`docker/Dockerfile.antigravity`](docker/Dockerfile.antigravity)
+and [`deploy/compose.antigravity.yaml`](deploy/compose.antigravity.yaml); release
+copies have the base image tag pinned to the release version.
+
+1. Build the overlay from the directory containing your deployment files (the
+   release `Dockerfile.antigravity` has the pinned base tag):
+
+   ```bash
+   docker build -f Dockerfile.antigravity -t hireme:antigravity .
+   ```
+
+   From a repo checkout, use `docker build -f docker/Dockerfile.antigravity -t hireme:antigravity .`
+   (the repo copy tracks the base image's `:latest` tag).
+
+2. Start the stack with the override:
+
+   ```bash
+   docker compose -f compose.yaml -f compose.antigravity.yaml up -d
+
+   # External PostgreSQL:
+   # docker compose -f compose.external-db.yaml -f compose.antigravity.yaml up -d
+   ```
+
+3. Sign in once with your Google account:
+
+   ```bash
+   docker compose -f compose.yaml -f compose.antigravity.yaml exec app agy login --no-browser
+   ```
+
+   Open the printed `accounts.google.com` URL in your browser, sign in with the
+   Google account that has your Antigravity/Gemini plan, then copy the
+   authorization code (or full callback URL) from the final page and paste it at
+   the `Paste the authorization code...` prompt. The OAuth redirect goes to
+   `https://antigravity.google/oauth-callback`, so no port forwarding is needed.
+
+4. Verify:
+
+   ```bash
+   docker compose -f compose.yaml -f compose.antigravity.yaml exec app agy login --status
+   docker compose -f compose.yaml -f compose.antigravity.yaml exec app agy models
+   ```
+
+   `login --status` should exit 0 and show the signed-in account; `models` should
+   list the models available to that account.
+
+5. Confirm persistence across a recreate:
+
+   ```bash
+   docker compose -f compose.yaml -f compose.antigravity.yaml up -d --force-recreate
+   docker compose -f compose.yaml -f compose.antigravity.yaml exec app agy login --status
+   ```
+
+   It should remain signed in. Use `docker compose ... down` without `-v` to keep
+   the `antigravity_home` token volume; `down -v` deletes it and requires signing
+   in again.
+
+6. Configure HireMe: log in as an Op user, open **App Configuration**
+   (`/dashboard/app-configuration`) and set **Heavy AI** and/or **Workhorse AI**
+   to:
+
+   - **Provider:** `Antigravity Agent (agy CLI)`
+   - **agy Executable Path:** leave `agy` (or set `/usr/local/bin/agy`)
+   - **Custom Agent:** blank unless you use one
+   - **Fetch Models**, then choose a model (or leave blank for the CLI default)
+   - **Test Connection**, then **Save**
+
+   No backend restart is needed after login: each AI request spawns a new `agy`
+   process with the same UID, `HOME=/home/app` and token volume. Do not set
+   `GEMINI_API_KEY` or `modelProvider: gemini` for account mode.
+
+Run the login through `docker compose ... exec` (or `docker exec` on the running
+container with its default UID `1654`), not through a fresh `docker run` or
+`exec -u root`, so it uses the persisted home, the force-file-storage env and the
+right user. To sign out or switch accounts, run `agy logout` the same way and log
+in again. The OAuth token in `antigravity_home` is a credential: protect the
+volume like a secret.
+
 ## Configuration
 
 The app reads `/app/appsettings.Production.json`, mounted read-only from
@@ -183,9 +276,11 @@ generated invite code from **App Configuration** after logging in as Op.
 `/healthz` is anonymous and reports `200` when PostgreSQL is reachable and
 `503` otherwise. It is also used by the image's `HEALTHCHECK`.
 
-The image includes Chromium and the Playwright node runtime. Antigravity's
-local `agy` CLI is not included; HTTP OpenAI-compatible providers and OpenCode
-Go work without extra setup.
+The image includes Chromium and the Playwright node runtime. Antigravity's local
+`agy` CLI is not baked into the default image; the optional
+[Antigravity account-login overlay](#antigravity-account-login-agy-cli) installs
+it and supports Google-account login. HTTP OpenAI-compatible providers and
+OpenCode Go work without extra setup.
 
 ## Triggering a release
 
@@ -211,7 +306,9 @@ version already exists, it exits successfully without building unless
 2. `smoke` pulls that image, starts the bundled-Postgres Compose stack and runs
    [`scripts/smoke-image.sh`](scripts/smoke-image.sh) against it: health, runtime
    config, Turnstile site key, SPA fallback, 404s, auth gates, admin login,
-   bootstrap DB defaults and Op endpoints.
+   bootstrap DB defaults and Op endpoints. It also builds the
+   `Dockerfile.antigravity` overlay and checks that `agy` runs and prints the
+   Google-account login prompt (the OAuth exchange itself is interactive).
 3. `release` builds the combined archive and publishes/updates the GitHub
    Release with the archives, checksums and version-pinned deployment assets.
 
@@ -245,6 +342,10 @@ Each release is tagged with the combined version and has these assets:
 - `Caddyfile` — config for the optional `tls` profile
 - `appsettings.Production.example.json` — example config
 - `env.example` — example `.env` for Compose
+- `compose.antigravity.yaml` — optional override for the Antigravity `agy`
+  account-login overlay
+- `Dockerfile.antigravity` — overlay image that installs `agy` for
+  Google-account login (base image tag pinned to `<version>`)
 
 Both archives contain:
 
@@ -262,7 +363,9 @@ HireMe-<version>/
 The source templates for the deployment assets live in
 [`deploy/`](deploy/). `compose.yaml` in the repository uses
 `${HIREME_VERSION:-latest}`; the copies attached to releases have the release
-version substituted in place.
+version substituted in place. [`docker/Dockerfile.antigravity`](docker/Dockerfile.antigravity)
+tracks the base image's `:latest` tag in the repository; the release copy has
+the release version substituted in place.
 
 ## Building locally
 
@@ -279,6 +382,9 @@ PUBLISH=0 ./scripts/release.sh
 
 # Combined Docker image:
 docker build -f docker/Dockerfile -t hireme:dev .
+
+# Optional Antigravity account-login overlay (installs agy; base :latest):
+docker build -f docker/Dockerfile.antigravity -t hireme:antigravity .
 ```
 
 To publish a release locally, set `PUBLISH=1` and provide `GH_TOKEN` (or
@@ -288,8 +394,8 @@ push.
 
 [`scripts/release.sh`](scripts/release.sh) accepts these optional environment
 variables: `BACKEND_SRC`, `FRONTEND_SRC`, `BACKEND_REF`, `FRONTEND_REF`,
-`BACKEND_COMMIT`, `FRONTEND_COMMIT`, `DEPLOY_SRC`, `DIST_DIR`, `PUBLISH`,
-`OVERWRITE`, `REPO`, `TARGET` and `VERSION_ONLY`.
+`BACKEND_COMMIT`, `FRONTEND_COMMIT`, `DEPLOY_SRC`, `DOCKER_SRC`, `DIST_DIR`,
+`PUBLISH`, `OVERWRITE`, `REPO`, `TARGET` and `VERSION_ONLY`.
 
 The container smoke test can also be run locally against an existing server:
 

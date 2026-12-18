@@ -1,0 +1,25 @@
+# Optional overlay: runs HireMe with the Antigravity `agy` CLI installed and
+# signed in with a Google account. The OAuth token is stored in a file under
+# /home/app (AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, because the image has no OS
+# keyring) and persisted in the antigravity_home named volume.
+#
+# Build the overlay image first (see README.md / Dockerfile.antigravity):
+#   docker build -f Dockerfile.antigravity -t hireme:antigravity .
+# Then:
+#   docker compose -f compose.yaml -f compose.antigravity.yaml up -d
+#   docker compose -f compose.yaml -f compose.antigravity.yaml exec app agy login --no-browser
+#
+# It also works as an override for the external-database stack:
+#   docker compose -f compose.external-db.yaml -f compose.antigravity.yaml up -d
+services:
+  app:
+    image: hireme:antigravity
+    environment:
+      HOME: /home/app
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1"
+    volumes:
+      - antigravity_home:/home/app
+
+volumes:
+  antigravity_home:

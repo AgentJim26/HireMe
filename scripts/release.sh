@@ -11,6 +11,7 @@
 #   BACKEND_REF, FRONTEND_REF   ref labels recorded in the manifest (default: master)
 #   BACKEND_COMMIT, FRONTEND_COMMIT  commit overrides (default: HEAD of the checkout)
 #   DEPLOY_SRC                  deployment template directory (default: deploy)
+#   DOCKER_SRC                  Dockerfile directory (default: docker)
 #   DIST_DIR                    output directory (default: dist)
 #   PUBLISH                     1 to create/update the GitHub Release, 0 to only build (default: 1)
 #   OVERWRITE                   "true" to replace assets of an existing release (default: false)
@@ -52,6 +53,7 @@ VERSION_ONLY="${VERSION_ONLY:-0}"
 REPO="${REPO:-${GITHUB_REPOSITORY:-HireMeOrganisation/HireMe}}"
 TARGET="${TARGET:-${GITHUB_SHA:-}}"
 DEPLOY_SRC="$(abspath "${DEPLOY_SRC:-deploy}")"
+DOCKER_SRC="$(abspath "${DOCKER_SRC:-docker}")"
 
 [ -f "$BACKEND_SRC/HireMe.csproj" ] || die "backend checkout not found at $BACKEND_SRC"
 [ -f "$FRONTEND_SRC/package.json" ] || die "frontend checkout not found at $FRONTEND_SRC"
@@ -92,6 +94,8 @@ if [ "$VERSION_ONLY" = "1" ]; then
 fi
 
 [ -d "$DEPLOY_SRC" ] || die "deployment templates not found at $DEPLOY_SRC"
+[ -f "$DOCKER_SRC/Dockerfile.antigravity" ] ||
+  die "Antigravity overlay Dockerfile not found at $DOCKER_SRC/Dockerfile.antigravity"
 note "Package version: $version (backend $backend_version, frontend $frontend_version)"
 
 existing_release=false
@@ -241,6 +245,7 @@ const lines = [
   "- A static web server for `frontend/`. For Docker deployments, `backend/` serves the SPA same-origin; use the published image and compose files instead.",
   "",
   "Docker image: `ghcr.io/hiremeorganisation/hireme:<version>` — see the release assets `compose.yaml`, `compose.external-db.yaml`, `appsettings.Production.example.json` and `env.example`.",
+  "Optional Antigravity account-login overlay: release assets `Dockerfile.antigravity` (base tag pinned to this release) and `compose.antigravity.yaml`; see https://github.com/HireMeOrganisation/HireMe#antigravity-account-login-agy-cli.",
   "",
   "Setup guides:",
   "- https://github.com/HireMeOrganisation/HireMe-Backend#getting-started",
@@ -292,10 +297,14 @@ const lines = [
   "- `Caddyfile` — optional `tls` profile reverse proxy",
   "- `appsettings.Production.example.json` — example config file",
   "- `env.example` — example `.env` for Compose",
+  "- `compose.antigravity.yaml` — optional override for the Antigravity `agy` account-login overlay",
+  "- `Dockerfile.antigravity` — derived image that installs `agy` for Google-account login (base tag pinned to this release)",
   "",
   "The package contains `backend/` (.NET 10 publish output), `frontend/` (static Vite build), `manifest.json`, `VERSION`, `README.md`, `LICENSE` and `licenses/` (licensing policies and third-party notices).",
   "",
   "Quick start: place the attached files in one directory, copy `env.example` to `.env` and set the database password, copy `appsettings.Production.example.json` to `appsettings.Production.json` and fill in secrets, then run `docker compose up -d`. For built-in HTTPS set `HIREME_DOMAIN` and run `docker compose --profile tls up -d`.",
+  "",
+  "Optional Antigravity account login: `docker build -f Dockerfile.antigravity -t hireme:antigravity .`, add `-f compose.antigravity.yaml` to the Compose commands, then run `agy login --no-browser` inside the app container. Full steps: https://github.com/HireMeOrganisation/HireMe#antigravity-account-login-agy-cli",
   "",
 ];
 fs.writeFileSync(env.RELEASE_NOTES, lines.join("\n"));
@@ -305,7 +314,7 @@ NODE
 note "Rendering deployment assets"
 deploy_out="$DIST_DIR/deploy"
 mkdir -p "$deploy_out"
-for deploy_file in Caddyfile appsettings.Production.example.json env.example; do
+for deploy_file in Caddyfile appsettings.Production.example.json env.example compose.antigravity.yaml; do
   cp "$DEPLOY_SRC/$deploy_file" "$deploy_out/$deploy_file"
 done
 for deploy_file in compose.yaml compose.external-db.yaml; do
@@ -319,6 +328,17 @@ for deploy_file in compose.yaml compose.external-db.yaml; do
     die "deploy template rendering failed for $deploy_file"
   fi
 done
+HIREME_VERSION="$version" node -e '
+  const fs = require("node:fs");
+  const input = fs.readFileSync(process.argv[1], "utf8");
+  const output = input.replaceAll(
+    "ghcr.io/hiremeorganisation/hireme:latest",
+    "ghcr.io/hiremeorganisation/hireme:" + process.env.HIREME_VERSION);
+  fs.writeFileSync(process.argv[2], output);
+' "$DOCKER_SRC/Dockerfile.antigravity" "$deploy_out/Dockerfile.antigravity"
+if grep -q "hireme:latest" "$deploy_out/Dockerfile.antigravity"; then
+  die "overlay Dockerfile rendering failed for Dockerfile.antigravity"
+fi
 
 note "Creating archives"
 (
@@ -343,6 +363,8 @@ if [ "$PUBLISH" = "1" ]; then
     "$deploy_out/Caddyfile"
     "$deploy_out/appsettings.Production.example.json"
     "$deploy_out/env.example"
+    "$deploy_out/compose.antigravity.yaml"
+    "$deploy_out/Dockerfile.antigravity"
   )
 
   if [ "$existing_release" = "true" ]; then

@@ -198,6 +198,21 @@ jobs:
           HIREME_VERSION: ${{ needs.prepare.outputs.version }}
         run: ./scripts/smoke-image.sh
 
+      - name: Validate Antigravity account-login overlay image
+        env:
+          HIREME_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f docker/Dockerfile.antigravity.ci' EXIT
+          sed "s|ghcr.io/hiremeorganisation/hireme:latest|ghcr.io/hiremeorganisation/hireme:${HIREME_VERSION}|g" \
+            docker/Dockerfile.antigravity > docker/Dockerfile.antigravity.ci
+          docker build -f docker/Dockerfile.antigravity.ci -t hireme:antigravity .
+          docker run --rm --entrypoint /usr/local/bin/agy hireme:antigravity --version
+          out="$(printf '' | docker run --rm -i --entrypoint /usr/local/bin/agy hireme:antigravity login --no-browser 2>&1 || true)"
+          printf '%s\n' "$out" | grep -q 'Open this URL in a browser to sign in with Google'
+          printf '%s\n' "$out" | grep -q 'Paste the authorization code'
+          echo 'Antigravity overlay smoke passed (agy installed; account login prompt works).'
+
   release:
     name: Build package and publish release
     needs: [prepare, docker, smoke]
