@@ -82,8 +82,8 @@ Compose network. Postgres has no host port. Its credentials come from `.env`
 and are passed to the app as `ConnectionStrings__DefaultConnection` and
 `ConnectionStrings__HangfireConnection` environment overrides. Persisted state
 is limited to the `pgdata` and `hireme_keys` volumes (plus Caddy's own volumes
-if the optional TLS profile is enabled). The app uses `shm_size: 1gb` for
-Chromium.
+if the optional TLS profile is enabled, and `antigravity_home` when using the
+optional Antigravity overlay below). The app uses `shm_size: 1gb` for Chromium.
 
 ### HTTPS with the optional Caddy profile
 
@@ -143,6 +143,10 @@ a Google account (Antigravity/Gemini plan session, not a Gemini API key):
 The source copies are [`docker/Dockerfile.antigravity`](docker/Dockerfile.antigravity)
 and [`deploy/compose.antigravity.yaml`](deploy/compose.antigravity.yaml); release
 copies have the base image tag pinned to the release version.
+
+The base HireMe image must be pullable on the build host: make the GHCR package
+public (see the visibility note under [Triggering a release](#triggering-a-release))
+or `docker login ghcr.io` first.
 
 1. Build the overlay from the directory containing your deployment files (the
    release `Dockerfile.antigravity` has the pinned base tag):
