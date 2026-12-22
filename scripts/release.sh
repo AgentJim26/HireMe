@@ -168,18 +168,17 @@ playwright_version="$(
     process.stdout.write(entry ? entry.split("/")[1] : "");
   ' "$stage/backend/HireMe.deps.json"
 )"
-if [ -n "$playwright_version" ]; then
-  nuget_root="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
-  playwright_node_root="$nuget_root/microsoft.playwright/$playwright_version/.playwright/node"
-  for platform in linux-x64 linux-arm64; do
-    if [ -d "$playwright_node_root/$platform" ]; then
-      mkdir -p "$stage/backend/.playwright/node/$platform"
-      cp -R "$playwright_node_root/$platform/." "$stage/backend/.playwright/node/$platform/"
-      chmod +x "$stage/backend/.playwright/node/$platform/node"
-      note "Including Playwright Node runtime for $platform ($playwright_version)"
-    fi
-  done
-fi
+[ -n "$playwright_version" ] || die "could not determine Microsoft.Playwright version from HireMe.deps.json"
+nuget_root="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
+playwright_node_root="$nuget_root/microsoft.playwright/$playwright_version/.playwright/node"
+for platform in linux-x64 linux-arm64; do
+  [ -f "$playwright_node_root/$platform/node" ] ||
+    die "Playwright $platform Node runtime not found at $playwright_node_root/$platform/node"
+  mkdir -p "$stage/backend/.playwright/node/$platform"
+  cp -R "$playwright_node_root/$platform/." "$stage/backend/.playwright/node/$platform/"
+  chmod +x "$stage/backend/.playwright/node/$platform/node"
+  note "Including Playwright Node runtime for $platform ($playwright_version)"
+done
 
 note "Building frontend $frontend_version from $FRONTEND_REF ($frontend_commit)"
 (
